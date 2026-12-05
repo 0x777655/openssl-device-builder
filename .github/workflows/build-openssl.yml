@@ -1,0 +1,161 @@
+name: Auto Build OpenSSL 3.5.x for ARM
+
+on:
+  schedule:
+    # 每天 UTC 02:00 检查一次 OpenSSL 3.5.x 是否有新版本
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '可选：指定版本号（留空则自动获取最新 3.5.x）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  check-version:
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      openssl_version: ${{ steps.resolve.outputs.openssl_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest OpenSSL 3.5.x version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANUAL_VER="${{ inputs.version }}"
+
+          if [ -n "$MANUAL_VER" ]; then
+            LATEST_VER="$MANUAL_VER"
+          else
+            # 从 OpenSSL 源码目录或 GitHub Releases 查询最新的 3.5.x 版本号
+            LATEST_VER=$(curl -fsSL "https://api.github.com/repos/openssl/openssl/releases?per_page=50" \
+              | grep -oE '"tag_name":[[:space:]]*"openssl-3\.5\.[0-9]+"' \
+              | sed -E 's/.*"openssl-(3\.5\.[0-9]+)".*/\1/' \
+              | sort -V \
+              | tail -n1)
+          fi
+
+          if [ -z "$LATEST_VER" ]; then
+            echo "未能获取到 OpenSSL 3.5.x 版本号" >&2
+            exit 1
+          fi
+
+          TAG_NAME="openssl-3.5-opt-${LATEST_VER}"
+          echo "检测到的最新版本: ${LATEST_VER}"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$MANUAL_VER" ]; then
+            SHOULD_BUILD="true"
+          elif git rev-parse "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            echo "版本 ${LATEST_VER} 已构建过，跳过编译。"
+            SHOULD_BUILD="false"
+          else
+            SHOULD_BUILD="true"
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "openssl_version=${LATEST_VER}" >> "$GITHUB_OUTPUT"
+
+  build-openssl:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu22-aarch64
+            platform: linux/arm64
+            image: ubuntu:22.04
+            target: linux-aarch64
+            is_buster: "false"
+          - name: debian10-armv7l
+            platform: linux/arm/v7
+            image: debian:buster
+            target: linux-armv4
+            is_buster: "true"
+
+    steps:
+      - name: Set up QEMU and binfmt
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,arm
+
+      - name: Build OpenSSL in /opt/openssl
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out rootfs
+
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD/out:/out" \
+            -v "$PWD/rootfs:/rootfs" \
+            -e OPENSSL_VER="${{ needs.check-version.outputs.openssl_version }}" \
+            -e TARGET="${{ matrix.target }}" \
+            -e NAME="${{ matrix.name }}" \
+            -e IS_BUSTER="${{ matrix.is_buster }}" \
+            "${{ matrix.image }}" bash -c '
+              set -euo pipefail
+              if [ "$IS_BUSTER" = "true" ]; then
+                sed -i "s|deb.debian.org/debian|archive.debian.org/debian|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g; /buster-updates/d" /etc/apt/sources.list
+                echo "Acquire::Check-Valid-Until \"false\";" > /etc/apt/apt.conf.d/99no-check-valid
+              fi
+
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                build-essential perl make wget ca-certificates
+
+              cd /usr/local/src
+              wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz"
+              tar -xf "openssl-${OPENSSL_VER}.tar.gz"
+              cd "openssl-${OPENSSL_VER}"
+
+              ./Configure "${TARGET}" \
+                --prefix=/opt/openssl \
+                --openssldir=/opt/openssl/ssl \
+                --libdir=lib \
+                -Wl,-rpath,/opt/openssl/lib
+
+              JOBS=$(nproc)
+              if [ "$TARGET" = "linux-armv4" ] && [ "$JOBS" -gt 2 ]; then
+                JOBS=2
+              fi
+
+              make -j"${JOBS}"
+              make install_sw install_dev DESTDIR=/rootfs
+              rm -rf /rootfs/opt/openssl/share/man /rootfs/opt/openssl/share/doc /rootfs/opt/openssl/html
+              tar -C /rootfs -czf "/out/openssl-${OPENSSL_VER}-${NAME}.tar.gz" .
+            '
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openssl-${{ needs.check-version.outputs.openssl_version }}-${{ matrix.name }}
+          path: out/*.tar.gz
+          retention-days: 30
+
+  publish-release:
+    needs: [check-version, build-openssl]
+    if: always() && needs.check-version.outputs.should_build == 'true' && needs.build-openssl.result == 'success'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create Release and upload tarballs
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: openssl-3.5-opt-${{ needs.check-version.outputs.openssl_version }}
+          name: OpenSSL ${{ needs.check-version.outputs.openssl_version }} (/opt/openssl)
+          files: dist/**/*.tar.gz

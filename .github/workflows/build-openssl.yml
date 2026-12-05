@@ -83,6 +83,11 @@ jobs:
             image: debian:buster
             target: linux-armv4
             is_buster: "true"
+          - name: debian11-aarch64
+            platform: linux/arm64
+            image: debian:bullseye
+            target: linux-aarch64
+            is_buster: "false"
 
     steps:
       - name: Set up QEMU and binfmt

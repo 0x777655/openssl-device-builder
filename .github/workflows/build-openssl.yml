@@ -69,9 +69,7 @@ jobs:
 
   build-openssl:
     needs: check-version
-    if: |
-      needs.check-version.outputs.should_build == 'true' &&
-      (inputs.target_filter == '' || inputs.target_filter == 'all' || inputs.target_filter == matrix.name)
+    if: needs.check-version.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 240
     strategy:
@@ -96,11 +94,13 @@ jobs:
 
     steps:
       - name: Set up QEMU and binfmt
+        if: inputs.target_filter == '' || inputs.target_filter == 'all' || inputs.target_filter == matrix.name
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64,arm
 
       - name: Build OpenSSL in /opt/openssl
+        if: inputs.target_filter == '' || inputs.target_filter == 'all' || inputs.target_filter == matrix.name
         shell: bash
         run: |
           set -euo pipefail
@@ -165,6 +165,7 @@ jobs:
             '
 
       - name: Upload artifact
+        if: inputs.target_filter == '' || inputs.target_filter == 'all' || inputs.target_filter == matrix.name
         uses: actions/upload-artifact@v4
         with:
           name: openssl-${{ needs.check-version.outputs.openssl_version }}-${{ matrix.name }}
